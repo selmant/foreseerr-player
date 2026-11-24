@@ -9,7 +9,10 @@ import 'package:moonfin/ui/navigation/app_router.dart'
     show PlayerRouteObserver, appRouter;
 import 'package:moonfin/ui/navigation/destinations.dart';
 import 'package:moonfin/ui/screens/setup/setup_wizard_gate.dart';
+import 'package:moonfin/util/episode_playability.dart';
 import 'package:moonfin/util/fullscreen_helper.dart';
+import 'package:moonfin/util/season_queue_context.dart';
+import 'package:server_core/server_core.dart' show MediaServerClient;
 import 'package:playback_core/playback_core.dart' show PlaybackManager;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -90,6 +93,7 @@ class ForeseerrPlayer {
         0;
     final item = AggregatedItem(id: itemId, serverId: serverId, rawData: data);
     final isAudio = data['MediaType'] == 'Audio' || data['Type'] == 'Audio';
+    final (queue, startIndex) = await _queueFor(client, item);
 
     await _beginStart();
     try {
@@ -100,9 +104,11 @@ class ForeseerrPlayer {
           ),
         );
       }
-      await GetIt.instance<PlaybackManager>().playItems([
-        item,
-      ], startPosition: Duration(microseconds: ticks ~/ 10));
+      await GetIt.instance<PlaybackManager>().playItems(
+        queue,
+        startIndex: startIndex,
+        startPosition: Duration(microseconds: ticks ~/ 10),
+      );
     } catch (_) {
       _endStart();
       unawaited(GetIt.instance<PlaybackManager>().stop(userInitiated: false));
@@ -110,6 +116,60 @@ class ForeseerrPlayer {
       _sync();
       rethrow;
     }
+  }
+
+  /// What to queue for [item], and where in it [item] stands: an episode
+  /// brings the rest of its season, as Moonfin's own episode play does, so
+  /// the player's next button and autoplay have somewhere to go (with a lone
+  /// item, next runs it to its end and the player closes). Moonfin rolls a
+  /// season queue on into the next season itself.
+  Future<(List<AggregatedItem>, int)> _queueFor(
+    MediaServerClient client,
+    AggregatedItem item,
+  ) async {
+    final alone = ([item], 0);
+    final seriesId = item.seriesId;
+    final seasonId = item.seasonId;
+    if (item.type?.toLowerCase() != 'episode' ||
+        seriesId == null ||
+        seriesId.isEmpty ||
+        seasonId == null ||
+        seasonId.isEmpty) {
+      return alone;
+    }
+    final List<AggregatedItem> episodes;
+    try {
+      final data = await client.itemsApi.getEpisodes(
+        seriesId,
+        seasonId: seasonId,
+        fields: kSeasonQueueEpisodeFields,
+      );
+      episodes = orderSeasonEpisodes(
+        ((data['Items'] as List?) ?? const [])
+            .whereType<Map<String, dynamic>>()
+            .where((raw) => '${raw['Id'] ?? ''}'.isNotEmpty)
+            .map(
+              (raw) => AggregatedItem(
+                id: '${raw['Id']}',
+                serverId: item.serverId,
+                rawData: raw,
+              ),
+            )
+            .toList(),
+      );
+    } catch (e) {
+      debugPrint('[Foreseerr] no season queue for ${item.id}: $e');
+      return alone;
+    }
+    final queue = [
+      for (final episode in episodes)
+        if (episode.id == item.id)
+          item
+        else if (isEligibleNextEpisodeCandidate(episode))
+          episode,
+    ];
+    final at = queue.indexWhere((e) => e.id == item.id);
+    return at < 0 ? alone : (queue, at);
   }
 
   /// Puts Moonfin on [parkPath], unless a player is up.
