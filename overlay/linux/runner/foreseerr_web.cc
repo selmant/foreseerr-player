@@ -615,6 +615,21 @@ void EnsureWebView() {
       settings, "ForeseerrPlayer", nullptr);
   webkit_settings_set_enable_developer_extras(
       settings, g_getenv("FORESEERR_WEB_DEVTOOLS") != nullptr);
+  // WebKitGTK 2.54 scrolls on a thread of its own, and that thread and the
+  // page's main thread can each wait for a lock the other holds (seen in
+  // WTF::Lock::lockSlow on both): the page then stops for good, its input
+  // and scripts with it, while CSS animations go on as if it were alive.
+  // Scrolling on the main thread, like before WebKit had the thread, can't.
+  g_autoptr(WebKitFeatureList) features = webkit_settings_get_all_features();
+  for (gsize i = 0; i < webkit_feature_list_get_length(features); i++) {
+    WebKitFeature* feature = webkit_feature_list_get(features, i);
+    const gchar* id = webkit_feature_get_identifier(feature);
+    if (g_strcmp0(id, "ThreadedScrolling") == 0 ||
+        g_strcmp0(id, "AsyncOverflowScrolling") == 0 ||
+        g_strcmp0(id, "AsyncFrameScrolling") == 0) {
+      webkit_settings_set_feature_enabled(settings, feature, FALSE);
+    }
+  }
   GdkRGBA background = {0.067, 0.094, 0.153, 1.0};  // Foreseerr's gray-900
   webkit_web_view_set_background_color(web, &background);
   webkit_web_view_set_zoom_level(web, SavedZoom());
