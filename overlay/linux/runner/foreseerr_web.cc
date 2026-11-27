@@ -8,7 +8,21 @@
 #include <unistd.h>
 #include <webkit2/webkit2.h>
 
+#ifdef GDK_WINDOWING_WAYLAND
+#include <gdk/gdkwayland.h>
+#include <wayland-client.h>
+// libwayland-client is GTK's, already loaded; the runner doesn't link it
+// itself (that would take a change to Moonfin's CMake), so the few calls
+// below resolve against GTK's copy, and are null without it.
+#pragma weak wl_proxy_marshal_flags
+#pragma weak wl_proxy_add_listener
+#pragma weak wl_proxy_destroy
+#pragma weak wl_proxy_get_version
+#pragma weak wl_callback_interface
+#endif
+
 #include <cstdio>
+#include <initializer_list>
 
 // The WebKitGTK 4.1 API this uses (website data manager, persistent cookie
 // storage) is deprecated in newer releases, but still the only way there.
@@ -421,6 +435,108 @@ gboolean TrimMemory(gpointer) {
   return G_SOURCE_REMOVE;
 }
 
+// Off screen (another workspace, a hidden scratchpad) the window kept
+// drawing every frame the page made: GTK paints this window through EGL,
+// because of Flutter's GL, and that path never asks the compositor for
+// frame callbacks, so nothing held it back the way a plain GTK window is
+// held back once the compositor stops answering. Left open on another
+// workspace for hours, it burnt a core on an animation nobody saw.
+//
+// So the app asks for a frame callback itself, once a second. The
+// compositor only answers for a window it shows; while it doesn't, the
+// window's updates are frozen and WebKit, whose frames then stay
+// unconsumed, stops making new ones. The first answer, or any input,
+// thaws it, and GTK puts up the frame it already had.
+bool window_offscreen = false;
+bool updates_frozen = false;
+
+void UpdateFreeze() {
+  GtkWidget* toplevel =
+      overlay != nullptr ? gtk_widget_get_toplevel(overlay) : nullptr;
+  GdkWindow* window =
+      toplevel != nullptr ? gtk_widget_get_window(toplevel) : nullptr;
+  // Only the page: Moonfin's player keeps going whatever happens.
+  bool freeze = window != nullptr && window_offscreen &&
+                g_strcmp0(mode, "web") == 0;
+  if (freeze == updates_frozen || window == nullptr) return;
+  updates_frozen = freeze;
+  if (freeze) {
+    gdk_window_freeze_updates(window);
+  } else {
+    gdk_window_thaw_updates(window);
+  }
+}
+
+void SetOffscreen(bool offscreen, const gchar* why) {
+  if (offscreen == window_offscreen) return;
+  window_offscreen = offscreen;
+  printf("[Foreseerr] window %s (%s)\n",
+         offscreen ? "off screen, page paused" : "on screen", why);
+  UpdateFreeze();
+}
+
+#ifdef GDK_WINDOWING_WAYLAND
+wl_callback* frame_probe = nullptr;
+gint64 frame_probe_sent = 0;
+
+void OnFrameProbeDone(void*, wl_callback* callback, uint32_t) {
+  wl_callback_destroy(callback);
+  frame_probe = nullptr;
+  SetOffscreen(false, "compositor drew it");
+}
+
+const wl_callback_listener frame_probe_listener = {OnFrameProbeDone};
+
+gboolean ProbeWindow(gpointer) {
+  if (frame_probe != nullptr) {
+    if (g_get_monotonic_time() - frame_probe_sent > G_USEC_PER_SEC) {
+      SetOffscreen(true, "no frame from the compositor for a second");
+    }
+    return G_SOURCE_CONTINUE;
+  }
+  GtkWidget* toplevel =
+      overlay != nullptr ? gtk_widget_get_toplevel(overlay) : nullptr;
+  GdkWindow* window =
+      toplevel != nullptr ? gtk_widget_get_window(toplevel) : nullptr;
+  if (window == nullptr || !GDK_IS_WAYLAND_WINDOW(window)) {
+    return G_SOURCE_CONTINUE;
+  }
+  wl_surface* surface = gdk_wayland_window_get_wl_surface(window);
+  if (surface == nullptr) return G_SOURCE_CONTINUE;
+  frame_probe = wl_surface_frame(surface);
+  wl_callback_add_listener(frame_probe, &frame_probe_listener, nullptr);
+  // Nothing else is pending on the surface between GTK's own frames.
+  wl_surface_commit(surface);
+  frame_probe_sent = g_get_monotonic_time();
+  return G_SOURCE_CONTINUE;
+}
+#endif
+
+// Input only reaches a window the user can see.
+gboolean OnWindowInput(GtkWidget*, GdkEvent*, gpointer) {
+  SetOffscreen(false, "input");
+  return FALSE;
+}
+
+// On the window and on each view with a GdkWindow of its own, whose pointer
+// events never reach the window.
+void WatchInput(GtkWidget* widget) {
+  for (const gchar* signal : {"key-press-event", "button-press-event",
+                              "motion-notify-event", "scroll-event"}) {
+    g_signal_connect(widget, signal, G_CALLBACK(OnWindowInput), nullptr);
+  }
+}
+
+void StartOffscreenProbe() {
+#ifdef GDK_WINDOWING_WAYLAND
+  if (GDK_IS_WAYLAND_DISPLAY(gdk_display_get_default()) &&
+      &wl_proxy_marshal_flags != nullptr &&
+      &wl_callback_interface != nullptr) {
+    g_timeout_add_seconds(1, ProbeWindow, nullptr);
+  }
+#endif
+}
+
 // What the window shows:
 //  - "web": the web view (Foreseerr, or the app's own page),
 //  - "blank": black, while the player gets ready or between two players,
@@ -458,6 +574,7 @@ void ApplyMode() {
     }
   }
   gtk_widget_grab_focus(show_web ? GTK_WIDGET(web) : GTK_WIDGET(flutter_view));
+  UpdateFreeze();
 }
 
 // The web view keeps its own cookies and storage under the app's data
@@ -507,6 +624,7 @@ void EnsureWebView() {
   g_signal_connect(web, "web-process-terminated",
                    G_CALLBACK(OnWebProcessTerminated), nullptr);
   g_signal_connect(web, "key-press-event", G_CALLBACK(OnKeyPress), nullptr);
+  WatchInput(GTK_WIDGET(web));
   g_signal_connect(web, "button-press-event", G_CALLBACK(OnButtonPress),
                    nullptr);
   g_signal_connect(web, "scroll-event", G_CALLBACK(OnScroll), nullptr);
@@ -640,6 +758,9 @@ void OnWindowAdd(GtkContainer* window, GtkWidget* child) {
   gtk_widget_show(curtain);
   gtk_widget_show(overlay);
   gtk_window_set_title(GTK_WINDOW(window), "Foreseerr");
+  WatchInput(GTK_WIDGET(window));
+  WatchInput(child);
+  StartOffscreenProbe();
 
   g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
   channel = fl_method_channel_new(
