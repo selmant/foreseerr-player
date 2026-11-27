@@ -393,6 +393,18 @@ gboolean OnCurtainDraw(GtkWidget*, cairo_t* cr, gpointer) {
   return TRUE;
 }
 
+// While the page is up it covers the window, yet GTK still draws everything
+// under it on each of its frames: Flutter's view (its GL frame read back
+// into the window) and the curtain, at the window's full size. A page that
+// animates anything (a loading card's pulse) thus cost a full redraw of all
+// three, 60 times a second, enough to keep the app's main thread busy and
+// its frames behind. Under the page, Flutter's view isn't drawn.
+gboolean page_covers_window = FALSE;
+
+gboolean OnFlutterViewDraw(GtkWidget*, cairo_t*, gpointer) {
+  return page_covers_window;
+}
+
 // A 4K play leaves about a gigabyte of freed memory in glibc's malloc arenas
 // (mpv's demuxer cache and decoder buffers), which glibc keeps for reuse
 // instead of returning it, so the app stayed that much bigger after every
@@ -424,7 +436,13 @@ void ApplyMode() {
     // The player's dispose can take up to two seconds after it closes.
     trim_source = g_timeout_add_seconds(5, TrimMemory, nullptr);
   }
-  bool show_curtain = g_strcmp0(mode, "player") != 0;
+  page_covers_window = show_web;
+  if (!show_web) {
+    gtk_widget_queue_draw(GTK_WIDGET(flutter_view));
+  }
+  // The page covers the curtain too.
+  bool show_curtain = g_strcmp0(mode, "blank") == 0 ||
+                      (g_strcmp0(mode, "player") != 0 && !show_web);
   if (show_curtain) {
     gtk_widget_show(curtain);
   } else {
@@ -615,6 +633,7 @@ void OnWindowAdd(GtkContainer* window, GtkWidget* child) {
   flutter_view = FL_VIEW(child);
   overlay = gtk_overlay_new();
   gtk_container_add(GTK_CONTAINER(overlay), child);
+  g_signal_connect(child, "draw", G_CALLBACK(OnFlutterViewDraw), nullptr);
   curtain = gtk_drawing_area_new();
   g_signal_connect(curtain, "draw", G_CALLBACK(OnCurtainDraw), nullptr);
   gtk_overlay_add_overlay(GTK_OVERLAY(overlay), curtain);
