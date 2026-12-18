@@ -33,13 +33,13 @@ lines of Moonfin's files change.
 | `dist/bundle` | The built app (ignored) |
 | `assets/foreseerr.png` | The app's icon (Foreseerr's) |
 | `scripts/sync.sh` | Check out the pin into `upstream/`, apply `patches/`, link `overlay/` |
-| `scripts/build.sh` | Build `dist/bundle` (low priority, in a build tree of its own) |
+| `scripts/build.sh` | Build `dist/bundle` (low priority, in a build tree of its own; `FORESEERR_BUILD_TREE` for a second checkout) |
 | `scripts/update-moonfin.sh` | Move the pin to Moonfin's latest release (or a given one) if everything still applies and compiles |
 | `scripts/latest-moonfin-release.sh` | Moonfin's newest release tag |
 | `scripts/package.sh` | Pack `dist/bundle` as a release tarball |
 | `scripts/export-patches.sh` | Write `upstream/`'s `foreseerr-player` commits back to `patches/` |
 | `scripts/link-overlay.sh` | Link `overlay/` into a checkout (sync and build do this) |
-| `scripts/install-linux.sh` | Add `dist/bundle` to the desktop's menu |
+| `scripts/install-linux.sh` | Add `dist/bundle` to the desktop's menu (`--profile` for a second copy) |
 
 Edit overlay files anywhere (the links in `upstream/` point at them). Edits
 to Moonfin's own files are commits on `upstream/`'s `foreseerr-player`
@@ -121,13 +121,30 @@ build (or `update-moonfin.sh`) with a clear error rather than a conflict:
 Foreseerr's play buttons navigate to one of these, with a fresh single-use
 ticket (`POST /api/v1/player/pair-tickets`); the web view hands it to the
 app instead of loading it, and only from Foreseerr's own page. The app reads
-the Jellyfin server and user from `/info`. Already signed in as that user,
-it just plays; if not, it redeems the ticket (`/redeem`) for the Jellyfin
-session Foreseerr holds for the user and signs in with it. Progress and
-errors show as a small notice on Foreseerr's page.
+the server and user from `/info`. Already signed in as that user, it just
+plays; if not, it redeems the ticket (`/redeem`):
+
+- **Jellyfin:** for the Jellyfin session Foreseerr holds for the user, and
+  signs in with it.
+- **Silo:** no session is handed over. The app opens a Silo sign-in with a
+  code (Moonfin's Quick Connect on Silo) and sends the code with the redeem;
+  Foreseerr approves it as the user, and Silo gives the app a session of its
+  own. The app then acts as the household profile the ticket names. A
+  profile with a PIN can't be used yet: the app has no screen to ask for it.
+
+Progress and errors show as a small notice on Foreseerr's page.
 
 Launched with such a link as its argument, the app plays it once
 Foreseerr is up.
+
+### A second copy for another Foreseerr
+
+`FORESEERR_PLAYER_PROFILE=<name>` runs the app as `org.foreseerr.player.<name>`:
+its own window and instance, Foreseerr address, sign-ins, player settings and
+log, in folders named after that id. Without it nothing changes. To add a
+menu entry for one (the same build serves every profile):
+
+    scripts/install-linux.sh --profile silo --name "Foreseerr (Silo)" [bundle-dir]
 
 ### Player settings in Foreseerr
 

@@ -3,8 +3,10 @@ import 'dart:async';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:get_it/get_it.dart';
+import 'package:moonfin/auth/models/login_state.dart';
 import 'package:moonfin/auth/models/server.dart';
 import 'package:moonfin/auth/models/user.dart';
+import 'package:moonfin/auth/repositories/auth_repository.dart';
 import 'package:moonfin/auth/repositories/server_repository.dart';
 import 'package:moonfin/auth/repositories/session_repository.dart';
 import 'package:moonfin/auth/store/authentication_preferences.dart';
@@ -12,7 +14,10 @@ import 'package:moonfin/auth/store/authentication_store.dart';
 import 'package:moonfin/data/services/media_server_client_factory.dart';
 import 'package:moonfin/ui/navigation/app_router.dart' show appRouter;
 import 'package:moonfin/ui/navigation/destinations.dart';
+import 'package:server_core/server_core.dart'
+    show MediaServerClient, QuickConnectKeys, ServerType;
 
+import 'pairing_info.dart';
 import 'player.dart';
 import 'shell.dart';
 
@@ -22,9 +27,15 @@ import 'shell.dart';
 /// `[&id=<itemId>[&startTicks=<ticks>]]` (`pair` works the same)
 ///
 /// Foreseerr sends a fresh single-use ticket with every play. The player
-/// asks Foreseerr which Jellyfin server and user it is for, switches to that
-/// user when it is already signed in, and otherwise redeems the ticket for
-/// the Jellyfin session Foreseerr holds for that user and signs in with it.
+/// asks Foreseerr which server and user it is for and switches to that user
+/// when it is already signed in. Otherwise it redeems the ticket:
+///
+/// - Jellyfin: for the Jellyfin session Foreseerr holds for that user, and
+///   signs in with it.
+/// - Silo: Foreseerr never hands a session over. The player opens a Silo
+///   sign-in with a code of its own, the redeem has Foreseerr approve that
+///   code as the user, and Silo then gives the player its own session.
+///
 /// Then it plays `id`. A ticket it didn't need just expires.
 class ForeseerrPairing {
   ForeseerrPairing._();
@@ -86,16 +97,28 @@ class ForeseerrPairing {
         contentType: Headers.jsonContentType,
       ),
     );
-    final info = (await api.post<Map<String, dynamic>>(
-      '/info',
-      data: {'ticket': ticket},
-    )).data!;
-    final urls = (info['serverUrls'] as List).cast<String>();
-    final userId = info['userId'] as String;
+    final info = PairingInfo.parse(
+      (await api.post<Map<String, dynamic>>(
+        '/info',
+        data: {'ticket': ticket},
+      )).data!,
+    );
+    final userId = info.moonfinUserId;
 
     final servers = GetIt.instance<ServerRepository>();
     await servers.loadStoredServers();
-    final server = await _server(servers, urls);
+    final server = await _server(
+      servers,
+      info.serverUrls,
+      name: info.silo ? 'Silo' : 'Jellyfin',
+    );
+    if (info.silo != (server.serverType == ServerType.silo)) {
+      throw StateError(
+        info.silo
+            ? '${server.address} is not a Silo server'
+            : '${server.address} is not a Jellyfin server',
+      );
+    }
     final session = GetIt.instance<SessionRepository>();
 
     if (session.activeServerId == server.id && session.activeUserId == userId) {
@@ -107,17 +130,104 @@ class ForeseerrPairing {
       validateToken: true,
     )) {
       ForeseerrShell.instance.notice('Signing in through Foreseerr…');
-      final redeemed = (await api.post<Map<String, dynamic>>(
-        '/redeem',
-        data: {'ticket': ticket},
-      )).data!;
-      await _signInWithToken(
-        server,
-        userId: redeemed['userId'] as String,
-        token: redeemed['accessToken'] as String,
-      );
+      if (info.silo) {
+        await _signInToSilo(api, ticket, server, info);
+      } else {
+        final redeemed = (await api.post<Map<String, dynamic>>(
+          '/redeem',
+          data: {'ticket': ticket},
+        )).data!;
+        await _signInWithToken(
+          server,
+          userId: redeemed['userId'] as String,
+          token: redeemed['accessToken'] as String,
+        );
+      }
     }
     ForeseerrPlayer.instance.park();
+  }
+
+  /// How long Silo may take to answer the approved sign-in. Foreseerr
+  /// approves before the redeem returns, so the first check has it.
+  static const _approvalTime = Duration(seconds: 30);
+
+  /// Signs in to Silo as the ticket's account with a code sign-in of the
+  /// player's own (Moonfin's Quick Connect on Silo), approved by Foreseerr,
+  /// then acts as the ticket's profile.
+  static Future<void> _signInToSilo(
+    Dio api,
+    String ticket,
+    Server server,
+    PairingInfo info,
+  ) async {
+    final profile = info.profileName ?? 'This';
+    if (info.profileHasPin) {
+      // A locked profile needs its PIN typed in, and the player has no
+      // screen for that.
+      throw StateError(
+        '$profile profile has a PIN in Silo, which the player cannot ask for',
+      );
+    }
+    final client = GetIt.instance<MediaServerClientFactory>().getClient(
+      serverId: server.id,
+      serverType: server.serverType,
+      baseUrl: server.address,
+    );
+    final request = await client.authApi.initiateQuickConnect();
+    final code = request['Code'] as String;
+    final secret = request['Secret'] as String;
+    await api.post<Map<String, dynamic>>(
+      '/redeem',
+      data: {'ticket': ticket, 'siloUserCode': code},
+    );
+    await _approved(client, secret);
+
+    final state = await GetIt.instance<AuthRepository>()
+        .authenticateWithQuickConnect(
+          client: client,
+          serverId: server.id,
+          secret: secret,
+        );
+    switch (state) {
+      case Authenticated() || SiloChooseProfile():
+        break;
+      case SiloCodeSignInPasswordChangeRequired():
+        throw StateError(
+          'Your Silo password is temporary. Change it in Silo, then play.',
+        );
+      default:
+        throw StateError('Silo did not finish the sign-in');
+    }
+    // Every profile of the account is stored now; the ticket says which one.
+    if (!await GetIt.instance<SessionRepository>().switchCurrentSession(
+      serverId: server.id,
+      userId: info.profileId!,
+    )) {
+      throw StateError('Could not switch to the $profile profile');
+    }
+    await GetIt.instance<AuthenticationPreferences>().setLastUserId(
+      info.profileId!,
+    );
+  }
+
+  /// Waits until Silo reports the code sign-in behind [secret] as approved.
+  static Future<void> _approved(MediaServerClient client, String secret) async {
+    final deadline = DateTime.now().add(_approvalTime);
+    while (true) {
+      final check = await client.authApi.checkQuickConnect(secret);
+      if (check['Authenticated'] == true) return;
+      final status = check[QuickConnectKeys.status];
+      if (status != null) {
+        throw StateError('Silo closed the sign-in ($status)');
+      }
+      if (DateTime.now().isAfter(deadline)) {
+        throw StateError('Silo did not approve the sign-in in time');
+      }
+      final wait = check[QuickConnectKeys.pollAfterSeconds];
+      await Future<void>.delayed(
+        Duration(seconds: wait is int ? wait.clamp(1, 5) : 2),
+      );
+    }
   }
 
   /// Waits for startup to restore the last session, as Moonfin's own links
@@ -176,8 +286,9 @@ class ForeseerrPairing {
   /// The stored server at one of [urls], added when there is none yet.
   static Future<Server> _server(
     ServerRepository servers,
-    List<String> urls,
-  ) async {
+    List<String> urls, {
+    required String name,
+  }) async {
     for (final url in urls) {
       try {
         final server = await servers.addServer(url);
@@ -186,17 +297,18 @@ class ForeseerrPairing {
         debugPrint('[Foreseerr] $url unreachable: $e');
       }
     }
-    throw StateError('Jellyfin is unreachable at ${urls.join(', ')}');
+    throw StateError('$name is unreachable at ${urls.join(', ')}');
   }
 
   static String _describe(Object e) {
     if (e is DioException) {
       final data = e.response?.data;
       final code = data is Map ? data['code'] : null;
-      if (code != null) return '$code';
+      if (code != null) return describePairingError('$code') ?? '$code';
       return e.message ?? e.type.name;
     }
     if (e is StateError) return e.message;
+    if (e is FormatException) return e.message;
     return '$e';
   }
 }
