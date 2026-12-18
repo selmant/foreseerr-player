@@ -1,0 +1,66 @@
+From 731c26bdefaecd0ce6f9d170ea328a8f898693e7 Mon Sep 17 00:00:00 2001
+From: Selman Trabzon <selman.trbzon@gmail.com>
+Date: Fri, 18 Dec 2026 21:32:41 +0300
+Subject: [PATCH] fix: apply the Foreseerr Profile 5 workaround on Linux Direct
+ Play
+
+Pass the route to the backend so the original stream metadata on a
+server transcode cannot activate the filter. Remove with the overlay
+workaround after Moonfin-Client/Moonfin-Core#2886.
+---
+ lib/playback/media_kit_player_backend.dart           | 7 +++++++
+ packages/playback_core/lib/src/playback_manager.dart | 2 ++
+ 2 files changed, 9 insertions(+)
+
+diff --git a/lib/playback/media_kit_player_backend.dart b/lib/playback/media_kit_player_backend.dart
+index ecdae9c60..a1877133f 100644
+--- a/lib/playback/media_kit_player_backend.dart
++++ b/lib/playback/media_kit_player_backend.dart
+@@ -10,6 +10,7 @@ import 'package:media_kit_video/media_kit_video.dart';
+ import 'package:path_provider/path_provider.dart';
+ import 'package:playback_core/playback_core.dart';
+
++import '../foreseerr/profile5.dart';
+ import '../preference/preference_constants.dart';
+ import '../preference/user_preferences.dart';
+ import '../util/auto_hdr_switcher.dart';
+@@ -276,6 +277,7 @@ class MediaKitPlayerBackend extends PlayerBackend
+   // Held the way media_kit normalizes it, since that is what its playlist
+   // reports back. A Windows path comes back with forward slashes.
+   String? _currentUrl;
++  final _profile5 = Profile5Conversion();
+
+   // The viewer asked for no subtitles. Held here so the deferred visibility
+   // pass can tell a fresh source apart from a choice it must not undo.
+@@ -768,6 +770,10 @@ class MediaKitPlayerBackend extends PlayerBackend
+   ) {
+     final controller = _videoController;
+     if (PlatformDetection.isLinux && controller != null) {
++      final native = _player.platform;
++      if (native is NativePlayer) {
++        native.onLoadHooks.add(() => _profile5.onLoad(native));
++      }
+       hdrOutput.window.bindSurface(controller);
+     }
+     _liveStartupObserverReady = _installLiveStartupObserver();
+@@ -1102,6 +1108,7 @@ class MediaKitPlayerBackend extends PlayerBackend
+     final subtitleGeneration = _subtitleSelectionGeneration;
+     final secondaryGeneration = _secondarySubtitleGeneration;
+     final media = mediaForPayload(url, payload);
++    _profile5.prepare(media.uri, payload);
+     _currentUrl = media.uri;
+     _isStale = true;
+     _embeddedCaptionTracks = const [];
+diff --git a/packages/playback_core/lib/src/playback_manager.dart b/packages/playback_core/lib/src/playback_manager.dart
+index 554483dd6..fd58841a2 100644
+--- a/packages/playback_core/lib/src/playback_manager.dart
++++ b/packages/playback_core/lib/src/playback_manager.dart
+@@ -3998,6 +3998,8 @@ class PlaybackManager implements AudioOwnable {
+             ? _subtitleLanguageForStream(_secondarySubtitleStreamIndex!)
+             : null,
+       );
++      backendMediaPayload['directPlay'] =
++          resolution.playMethod == StreamPlayMethod.directPlay;
+       await _arbiter?.acquire(AudioProducer.mainPlayback);
+       if (sessionToken != _playbackSessionToken) {
+         _cleanupPreemptedSession(item, resolution, startPosition);

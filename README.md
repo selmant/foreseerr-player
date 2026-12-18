@@ -47,12 +47,21 @@ branch, exported with `export-patches.sh`; keep them few and small.
 
 ### What touches Moonfin
 
-`patches/`, all in files Moonfin rarely changes, except the one line:
+The patches in `patches/` connect the overlay to Moonfin.
 
 | Patch | What |
 | --- | --- |
 | 0001 | Linux runner: `foreseerr-player` / `org.foreseerr.player`, WebKitGTK, `foreseerr_web.cc`, one call in `main.cc` |
 | 0002 | One `part` line in `settings_side_panel.dart`, so the overlay can read the settings search index |
+| 0003 | Pass the Direct Play decision to the player and register a Linux mpv load hook for Dolby Vision Profile 5 |
+
+The temporary workaround for [Moonfin #2886](https://github.com/Moonfin-Client/Moonfin-Core/issues/2886)
+uses FFmpeg's libplacebo filter to convert HEVC Profile 5 to BT.709 SDR
+locally during Direct Play. It requires FFmpeg with libplacebo and a working
+Vulkan driver. When hardware decoding is enabled, the filter uses copy-back
+for that file. mpv restores the previous options on unload. Remove patch
+0003, `overlay/lib/foreseerr/profile5.dart` and its test once the pinned
+Moonfin release renders Profile 5 correctly on Linux.
 
 Everything else uses Moonfin's public code, and a rename there fails the
 build (or `update-moonfin.sh`) with a clear error rather than a conflict:
