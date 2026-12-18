@@ -22,6 +22,8 @@
 #endif
 
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 
 // The WebKitGTK 4.1 API this uses (website data manager, persistent cookie
@@ -29,6 +31,33 @@
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 
 namespace {
+
+// The application id: what a second launch finds the running app by, the
+// window's class, and the name of the app's data, cache and state folders
+// (Moonfin's too: Flutter's plugins read it from the application).
+//
+// FORESEERR_PLAYER_PROFILE=<name> makes it APPLICATION_ID.<name>, so a second
+// copy of the app runs next to the first with everything of its own, for
+// another Foreseerr.
+const gchar* app_id = APPLICATION_ID;
+
+void UseProfile(GApplication* application) {
+  const gchar* profile = g_getenv("FORESEERR_PLAYER_PROFILE");
+  if (profile == nullptr || *profile == '\0') return;
+  g_autofree gchar* id = g_strconcat(APPLICATION_ID ".", profile, nullptr);
+  if (strchr(profile, '.') != nullptr || !g_application_id_is_valid(id)) {
+    // Not the default profile instead: that would open the wrong data.
+    fprintf(stderr,
+            "[Foreseerr] FORESEERR_PLAYER_PROFILE=%s is not a usable name "
+            "(letters, digits, - and _)\n",
+            profile);
+    exit(2);
+  }
+  app_id = g_intern_string(id);
+  // Before the application registers, which main() does next.
+  g_application_set_application_id(application, app_id);
+  g_set_prgname(app_id);
+}
 
 // Foreseerr's play links, from its pages.
 constexpr char kPlayScheme[] = "foreseerr-player:";
@@ -252,8 +281,7 @@ constexpr double kZoomSteps[] = {0.5, 0.67, 0.75, 0.8,  0.9, 1.0, 1.1,
 double scroll_zoom = 0;
 
 gchar* ZoomFile() {
-  return g_build_filename(g_get_user_data_dir(), APPLICATION_ID, "web-zoom",
-                          nullptr);
+  return g_build_filename(g_get_user_data_dir(), app_id, "web-zoom", nullptr);
 }
 
 double SavedZoom() {
@@ -582,9 +610,9 @@ void ApplyMode() {
 void EnsureWebView() {
   if (web != nullptr) return;
   g_autofree gchar* data_dir =
-      g_build_filename(g_get_user_data_dir(), APPLICATION_ID, "web", nullptr);
+      g_build_filename(g_get_user_data_dir(), app_id, "web", nullptr);
   g_autofree gchar* cache_dir =
-      g_build_filename(g_get_user_cache_dir(), APPLICATION_ID, "web", nullptr);
+      g_build_filename(g_get_user_cache_dir(), app_id, "web", nullptr);
   g_autofree gchar* cookie_file =
       g_build_filename(data_dir, "cookies.sqlite", nullptr);
   g_mkdir_with_parents(data_dir, 0700);
@@ -798,11 +826,11 @@ void OnStartup(GApplication*, gpointer) {
 // and WebKit's) would go nowhere. Unless it runs in a terminal, it goes to
 // a log of this run instead, with the run before kept next to it, so the
 // log of a crash survives starting the app again:
-// ~/.local/state/org.foreseerr.player/foreseerr-player{,.previous}.log
+// ~/.local/state/<application id>/foreseerr-player{,.previous}.log
 void LogToFile() {
   if (isatty(STDERR_FILENO)) return;
   g_autofree gchar* dir =
-      g_build_filename(g_get_user_state_dir(), APPLICATION_ID, nullptr);
+      g_build_filename(g_get_user_state_dir(), app_id, nullptr);
   g_mkdir_with_parents(dir, 0700);
   g_autofree gchar* log = g_build_filename(dir, "foreseerr-player.log", nullptr);
   g_autofree gchar* previous =
@@ -825,6 +853,7 @@ void LogToFile() {
 }  // namespace
 
 void foreseerr_web_install(GApplication* application) {
+  UseProfile(application);
   LogToFile();
   // WebKitGTK 2.54's Skia compositor flashes old frames during fades and
   // repaints without end on CSS backdrop-filter; the previous one draws on

@@ -4,10 +4,13 @@
 # dist/bundle, also while the app runs (see the swap at the end).
 #
 #   FLUTTER=/path/to/flutter scripts/build.sh
+#
+# FORESEERR_BUILD_TREE names another build tree, for a second checkout of
+# this repository: the default one belongs to whichever checkout made it.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 flutter=${FLUTTER:-flutter}
-tree="${XDG_CACHE_HOME:-$HOME/.cache}/foreseerr-player/build-tree"
+tree=${FORESEERR_BUILD_TREE:-"${XDG_CACHE_HOME:-$HOME/.cache}/foreseerr-player/build-tree"}
 
 if [ -e "$tree/.git" ]; then
   git -C "$tree" checkout -q -f --detach foreseerr-player
