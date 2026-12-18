@@ -1,4 +1,4 @@
-From c7298136fd598948775f22ae212ee48b4d8d28df Mon Sep 17 00:00:00 2001
+From 69630b376298cb7fe1fea5df8c31f173b2afaca7 Mon Sep 17 00:00:00 2001
 From: Selman Trabzon <selman.trbzon@gmail.com>
 Date: Sat, 21 Nov 2026 16:59:24 +0300
 Subject: [PATCH 1/2] build: linux runner for the foreseerr app
@@ -55,18 +55,23 @@ index 9d71e1ab2..d936416fd 100644
  
  target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 diff --git a/linux/runner/main.cc b/linux/runner/main.cc
-index e7c5c5437..f92480e7b 100644
+index 2685fc6b0..d62814348 100644
 --- a/linux/runner/main.cc
 +++ b/linux/runner/main.cc
-@@ -1,6 +1,8 @@
+@@ -1,5 +1,6 @@
+ #include <malloc.h>
+
 +#include "foreseerr_web.h"
  #include "my_application.h"
  
  int main(int argc, char** argv) {
+@@ -11,5 +12,6 @@ int main(int argc, char** argv) {
+   mallopt(M_TRIM_THRESHOLD, 128 * 1024 * 1024);
+
    g_autoptr(MyApplication) app = my_application_new();
 +  foreseerr_web_install(G_APPLICATION(app));
    return g_application_run(G_APPLICATION(app), argc, argv);
  }
 -- 
-2.56.0
+2.56.1
 
